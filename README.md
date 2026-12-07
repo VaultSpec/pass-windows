@@ -36,6 +36,11 @@ To use newer web app screens, move the submodule: `git -C pass-fe pull origin ma
 - SSH agent
 - Notification-area icon and start at sign-in
 
+## Code signing
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org). See the [code signing policy](docs/code-signing.md).
+
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).

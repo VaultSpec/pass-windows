@@ -1,10 +1,18 @@
-# Builds the Windows installers (NSIS .exe and .msi) for x64 and ARM64.
-#  - Pushes and pull requests: the installers are kept as workflow artifacts.
-#  - A tag v1.2.3: they go on a draft GitHub release named for it, with latest.json for the updater when the updater
-#    key is set up (secrets TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD; the public key is in tauri.conf.json).
-#    Check the draft, then publish it.
-#  - Code signing, once a certificate is set up (secrets WINDOWS_CERTIFICATE: the .pfx in base64,
-#    WINDOWS_CERTIFICATE_PASSWORD). Without it the installers are unsigned and SmartScreen warns on first run.
+# Builds the Windows installers: setup .exe for x64 and ARM64, .msi for x64.
+#
+#   build              the app's .exe per architecture, marked with its installer type (scripts/mark-bundle-type.py)
+#   sign-app           Authenticode-signs those .exe files (SignPath)
+#   package            packs the signed .exe into the installers (`tauri bundle --no-binary-patching`, which keeps
+#                      the signature intact)
+#   sign-installers    Authenticode-signs the installers (SignPath)
+#   publish            signs them for the updater, writes latest.json, adds fixed-name copies for vaultspec.me's
+#                      download links, and on a v1.2.3 tag makes a draft release of all of it. Check it, then publish.
+#
+# Code signing (docs/code-signing.md) is on once the SignPath secret and variables exist: secret SIGNPATH_API_TOKEN,
+# variables SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG. Without them the
+# installers are unsigned. A manual run can use a throwaway self-signed certificate instead, to test the pipeline.
+# Updater signing needs secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD; the public key is in
+# src-tauri/tauri.conf.json.
 name: Build
 
 on:
@@ -13,97 +21,251 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      signing:
+        description: 'Code signing for this run'
+        type: choice
+        options: [auto, self-signed test]
+        default: auto
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+env:
+  # signpath, self-signed or none
+  SIGNING: ${{ inputs.signing == 'self-signed test' && !startsWith(github.ref, 'refs/tags/') && 'self-signed' || (vars.SIGNPATH_ORGANIZATION_ID != '' && 'signpath' || 'none') }}
+
 jobs:
-  windows:
-    name: Windows (${{ matrix.arch }})
+  build:
+    name: Build (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64, target: x86_64-pc-windows-msvc, bundles: 'nsis,msi' }
+          - { arch: x64, target: x86_64-pc-windows-msvc, kinds: 'nsis msi' }
           # WiX (the .msi) has no ARM64 support in Tauri's bundler: the setup .exe only.
-          - { arch: arm64, target: aarch64-pc-windows-msvc, bundles: nsis }
+          - { arch: arm64, target: aarch64-pc-windows-msvc, kinds: 'nsis' }
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
           key: ${{ matrix.target }}
-
       - run: npm ci
-
-      - name: Signing
-        id: signing
-        shell: pwsh
-        env:
-          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          CERT: ${{ secrets.WINDOWS_CERTIFICATE }}
-          CERT_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      - run: npx tauri build --target ${{ matrix.target }} --no-bundle
+      - name: Mark a copy per installer type
+        shell: bash
         run: |
-          $args = "--target ${{ matrix.target }} --bundles ${{ matrix.bundles }}"
-          if ($env:UPDATER_KEY) { $args += " --config src-tauri/tauri.updater.conf.json" }
-          if ($env:CERT) {
-            $pfx = Join-Path $env:RUNNER_TEMP "certificate.pfx"
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT))
-            $password = ConvertTo-SecureString -String $env:CERT_PASSWORD -Force -AsPlainText
-            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
-            Remove-Item $pfx
-            $conf = @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; timestampUrl = "http://timestamp.digicert.com"; digestAlgorithm = "sha256" } } } | ConvertTo-Json -Depth 5
-            Set-Content -Path src-tauri/tauri.signing.conf.json -Value $conf
-            $args += " --config src-tauri/tauri.signing.conf.json"
-          }
-          "args=$args" >> $env:GITHUB_OUTPUT
+          for kind in ${{ matrix.kinds }}; do
+            python scripts/mark-bundle-type.py src-tauri/target/${{ matrix.target }}/release/vaultspec-pass.exe \
+              app/${{ matrix.arch }}-$kind/vaultspec-pass.exe $kind
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-app-${{ matrix.arch }}
+          path: app/
+          if-no-files-found: error
 
-      - uses: tauri-apps/tauri-action@v0
+  sign-app:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-app-*
+          merge-multiple: true
+          path: app
+      - name: Upload for signing
+        id: upload
+        if: env.SIGNING == 'signpath'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-app
+          path: app/
+      - name: Sign (SignPath)
+        if: env.SIGNING == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-app
+      - name: Sign (self-signed test certificate)
+        if: env.SIGNING == 'self-signed'
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=VaultSpec Pass pipeline test" -CertStoreLocation Cert:\CurrentUser\My
+          Copy-Item -Recurse app signed-app
+          Get-ChildItem signed-app -Recurse -Filter *.exe | ForEach-Object { Set-AuthenticodeSignature -FilePath $_.FullName -Certificate $cert -HashAlgorithm SHA256 | Out-Null }
+      - name: Unsigned
+        if: env.SIGNING == 'none'
+        shell: pwsh
+        run: Copy-Item -Recurse app signed-app
+      - name: Check
+        shell: pwsh
+        run: ./scripts/check-signatures.ps1 signed-app $env:SIGNING
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-app
+          path: signed-app/
+          if-no-files-found: error
+
+  package:
+    name: Package (${{ matrix.arch }})
+    needs: sign-app
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, target: x86_64-pc-windows-msvc, kinds: 'nsis msi' }
+          - { arch: arm64, target: aarch64-pc-windows-msvc, kinds: 'nsis' }
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-app
+          path: signed-app
+      - name: Package the signed app
+        shell: bash
+        run: |
+          release=src-tauri/target/${{ matrix.target }}/release
+          mkdir -p "$release" installers
+          for kind in ${{ matrix.kinds }}; do
+            cp signed-app/${{ matrix.arch }}-$kind/vaultspec-pass.exe "$release/vaultspec-pass.exe"
+            npx tauri bundle --target ${{ matrix.target }} --bundles $kind --no-binary-patching --no-sign
+          done
+          # GitHub turns spaces in asset names into dots; use dashes instead.
+          for f in "$release"/bundle/nsis/*-setup.exe "$release"/bundle/msi/*.msi; do
+            [ -f "$f" ] && cp "$f" "installers/$(basename "$f" | tr ' ' '-')"
+          done
+          ls -l installers
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installers-${{ matrix.arch }}
+          path: installers/
+          if-no-files-found: error
+
+  sign-installers:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-installers-*
+          merge-multiple: true
+          path: installers
+      - name: Upload for signing
+        id: upload
+        if: env.SIGNING == 'signpath'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installers
+          path: installers/
+      - name: Sign (SignPath)
+        if: env.SIGNING == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: installers
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installers
+      - name: Sign (self-signed test certificate)
+        if: env.SIGNING == 'self-signed'
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=VaultSpec Pass pipeline test" -CertStoreLocation Cert:\CurrentUser\My
+          Copy-Item -Recurse installers signed-installers
+          Get-ChildItem signed-installers -File | ForEach-Object { Set-AuthenticodeSignature -FilePath $_.FullName -Certificate $cert -HashAlgorithm SHA256 | Out-Null }
+      - name: Unsigned
+        if: env.SIGNING == 'none'
+        shell: pwsh
+        run: Copy-Item -Recurse installers signed-installers
+      - name: Check
+        shell: pwsh
+        run: ./scripts/check-signatures.ps1 signed-installers $env:SIGNING
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-installers
+          path: signed-installers/
+          if-no-files-found: error
+
+  publish:
+    needs: sign-installers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-installers
+          path: out
+      - name: Updater signatures and feed
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: VaultSpec Pass for Windows __VERSION__
-          releaseBody: Download the -setup.exe to install for your Windows account, or the .msi for managed installs.
-          releaseDraft: true
-          includeUpdaterJson: true
-          args: ${{ steps.signing.outputs.args }}
-
-      # Copies under fixed names, so vaultspec.me/download/windows can point at releases/latest/download/….
-      - name: Stable download names
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$tag" != "v$version" ]]; then echo "::error::tag $tag but package.json says $version"; exit 1; fi
+          for f in out/*-setup.exe out/*.msi; do
+            [ -f "$f" ] || continue
+            if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then npx tauri signer sign "$f" > /dev/null; fi
+          done
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            python3 scripts/update-feed.py out "$version" "https://github.com/${GITHUB_REPOSITORY}/releases/download/v$version"
+          fi
+          # Fixed names for vaultspec.me/download/windows (releases/latest/download/…)
+          cp out/*_x64-setup.exe out/VaultSpec-Pass-windows-x64-setup.exe
+          cp out/*_arm64-setup.exe out/VaultSpec-Pass-windows-arm64-setup.exe
+          cp out/*_x64_*.msi out/VaultSpec-Pass-windows-x64.msi
+          ls -l out
+      - name: Draft release
         if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          bundle=src-tauri/target/${{ matrix.target }}/release/bundle
-          out="$RUNNER_TEMP/stable" && mkdir -p "$out"
-          cp $bundle/nsis/*-setup.exe "$out/VaultSpec-Pass-windows-${{ matrix.arch }}-setup.exe"
-          if compgen -G "$bundle/msi/*.msi" > /dev/null; then cp $bundle/msi/*.msi "$out/VaultSpec-Pass-windows-${{ matrix.arch }}.msi"; fi
-          gh release upload "${{ github.ref_name }}" "$out"/* --clobber -R "${{ github.repository }}"
-
+          version=$(node -p "require('./package.json').version")
+          gh release create "$GITHUB_REF_NAME" out/* --draft --verify-tag \
+            --title "VaultSpec Pass for Windows $version" \
+            --notes "Download the -setup.exe to install for your Windows account, or the .msi for managed installs."
       - uses: actions/upload-artifact@v4
         with:
-          name: vaultspec-pass-windows-${{ matrix.arch }}
-          path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
-            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+          name: vaultspec-pass-windows
+          path: out/

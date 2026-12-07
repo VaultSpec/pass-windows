@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "app": the app's .exe, one copy per architecture and installer type
+     (x64-nsis/, x64-msi/, arm64-nsis/), signed before they are packaged. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="*/vaultspec-pass.exe" max-matches="unbounded">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
