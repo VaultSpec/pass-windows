@@ -1,7 +1,7 @@
 # Builds the Windows installers (NSIS .exe and .msi) for x64 and ARM64.
 #  - Pushes and pull requests: the installers are kept as workflow artifacts.
 #  - A tag v1.2.3: they go on a draft GitHub release named for it, with latest.json for the updater when the updater
-#    key is set up (secrets TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD; variable VSP_UPDATER_PUBKEY).
+#    key is set up (secrets TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD; the public key is in tauri.conf.json).
 #    Check the draft, then publish it.
 #  - Code signing, once a certificate is set up (secrets WINDOWS_CERTIFICATE: the .pfx in base64,
 #    WINDOWS_CERTIFICATE_PASSWORD). Without it the installers are unsigned and SmartScreen warns on first run.
@@ -80,7 +80,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          VSP_UPDATER_PUBKEY: ${{ vars.VSP_UPDATER_PUBKEY }}
         with:
           tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
           releaseName: VaultSpec Pass for Windows __VERSION__
