@@ -89,6 +89,19 @@ jobs:
           includeUpdaterJson: true
           args: ${{ steps.signing.outputs.args }}
 
+      # Copies under fixed names, so vaultspec.me/download/windows can point at releases/latest/download/….
+      - name: Stable download names
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bundle=src-tauri/target/${{ matrix.target }}/release/bundle
+          out="$RUNNER_TEMP/stable" && mkdir -p "$out"
+          cp $bundle/nsis/*-setup.exe "$out/VaultSpec-Pass-windows-${{ matrix.arch }}-setup.exe"
+          if compgen -G "$bundle/msi/*.msi" > /dev/null; then cp $bundle/msi/*.msi "$out/VaultSpec-Pass-windows-${{ matrix.arch }}.msi"; fi
+          gh release upload "${{ github.ref_name }}" "$out"/* --clobber -R "${{ github.repository }}"
+
       - uses: actions/upload-artifact@v4
         with:
           name: vaultspec-pass-windows-${{ matrix.arch }}
